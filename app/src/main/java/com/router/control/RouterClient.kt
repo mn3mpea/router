@@ -442,9 +442,19 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         jar.clear()
         sessionToken = ""
         tmpToken = ""
-        if (other == Mode.LUA) loginLua() else loginLegacy()
-        probeRead()
-        Diag.add("✔ دخلت تاني على $other")
+        try {
+            if (other == Mode.LUA) loginLua() else loginLegacy()
+            probeRead()
+            Diag.add("✔ دخلت تاني على $other")
+        } catch (e: RouterError) {
+            if (e.kind == ErrKind.AUTH) throw e
+            Diag.add("✖ الدخول التاني على $other فشل: ${e.message}")
+            throw RouterError(
+                ErrKind.SESSION,
+                "الجلسة انتهت والراوتر مش راضي يفتح جلسة جديدة. السجل فيه كل خطوة — ابعتهولي.",
+                e
+            )
+        }
     }
 
     // ---------------------------------------------------------------- read/write
