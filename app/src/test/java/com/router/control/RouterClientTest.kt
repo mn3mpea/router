@@ -23,6 +23,8 @@ class RouterClientTest {
     private val posts: MutableList<Pair<String, String>> = Collections.synchronizedList(ArrayList())
     @Volatile private var loginPosts = 0
     @Volatile private var expireSession = false
+    @Volatile private var sessionDead = false
+    @Volatile private var needTokenInQuery = false
 
     private val devicesXml = """
         <ajax_response_xml_root><OBJ_ACCESSDEV_ID>
@@ -172,6 +174,7 @@ class RouterClientTest {
                 posts.add("login" to body)
                 val expected = Zte.sha256("secret" + "999")
                 if (body.contains("Password=$expected")) {
+                    sessionDead = false
                     "{\"login_need_refresh\":true,\"sess_token\":\"sess2\"}"
                 } else {
                     "{\"loginErrMsg\":\"bad password\",\"login_need_refresh\":false}"
@@ -181,8 +184,10 @@ class RouterClientTest {
             query.contains("_type=menuView") -> viewHtml
 
             query.contains("_type=menuData") && method == "GET" -> {
-                if (expireSession) {
+                if (expireSession || sessionDead) {
                     "<html>SessionTimeout</html>"
+                } else if (needTokenInQuery && !query.contains("_sessionTOKEN=")) {
+                    "<html><body><div id=\"loginWrapper\"><form>password login</form></div></body></html>"
                 } else {
                     val tag = query.substringAfter("_tag=")
                     when {
@@ -275,6 +280,32 @@ class RouterClientTest {
         } catch (e: RouterError) {
             assertEquals(ErrKind.SESSION, e.kind)
         }
+    }
+
+    /**
+     * The H188A keeps the session on its side and wants the token handed back on every call.
+     * A client that only keeps a cookie gets the login page on the first read after login —
+     * exactly what the phone showed.
+     */
+    @Test
+    fun tokenMustComeBackOnEveryRead() {
+        val c = client()
+        c.connect()
+        needTokenInQuery = true
+        val devices = c.devices()
+        assertEquals(2, devices.size)
+        assertEquals(1, loginPosts)
+    }
+
+    /** A session that dies mid-use is re-opened once and the same call repeated, not dropped. */
+    @Test
+    fun deadSessionIsReopenedAndRetried() {
+        val c = client()
+        c.connect()
+        sessionDead = true
+        val devices = c.devices()
+        assertEquals(2, devices.size)
+        assertEquals(2, loginPosts)
     }
 
     @Test

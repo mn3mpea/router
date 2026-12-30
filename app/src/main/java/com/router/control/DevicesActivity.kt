@@ -11,6 +11,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -33,6 +34,7 @@ class DevicesActivity : AppCompatActivity() {
         window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
         setContentView(R.layout.activity_devices)
         prefs = Prefs(this)
+        Diag.init(this)
 
         if (Session.client == null) {
             startActivity(Intent(this, LoginActivity::class.java))
@@ -53,6 +55,7 @@ class DevicesActivity : AppCompatActivity() {
         }
 
         findViewById<TextView>(R.id.refresh).setOnClickListener { load() }
+        findViewById<TextView>(R.id.logBtn).setOnClickListener { showLog() }
         findViewById<TextView>(R.id.tabWifi).setOnClickListener {
             startActivity(Intent(this, WifiActivity::class.java))
         }
@@ -87,8 +90,8 @@ class DevicesActivity : AppCompatActivity() {
                 val problem = err
                 if (problem != null) {
                     banner.visibility = View.VISIBLE
-                    banner.text = describe(problem)
-                    if (problem is RouterError && problem.kind == ErrKind.SESSION) {
+                    banner.text = describe(problem) + "\n" + getString(R.string.log_tip)
+                    if (problem is RouterError && problem.kind == ErrKind.AUTH) {
                         backToLogin(problem.message ?: "")
                     }
                 } else {
@@ -107,6 +110,25 @@ class DevicesActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun showLog() {
+        val view = TextView(this).apply {
+            text = Diag.text().ifBlank { getString(R.string.log_empty) }
+            textSize = 9f
+            setTextColor(getColor(R.color.text2))
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(40, 30, 40, 10)
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.log_title)
+            .setView(scroll)
+            .setPositiveButton(R.string.share_log) { _, _ -> LogShare.share(this) }
+            .setNeutralButton(R.string.copy_log) { _, _ -> LogShare.copy(this) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun describe(e: Throwable): String = when (e) {

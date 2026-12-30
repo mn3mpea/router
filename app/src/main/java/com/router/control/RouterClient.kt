@@ -23,25 +23,6 @@ enum class ErrKind { UNREACHABLE, AUTH, SESSION, REFUSED, UNSUPPORTED, OTHER }
 
 class RouterError(val kind: ErrKind, msg: String, cause: Throwable? = null) : Exception(msg, cause)
 
-/** Small in-memory log so a failure says what the router actually answered. */
-object Diag {
-    private val lines = ArrayDeque<String>()
-
-    @Synchronized
-    fun add(line: String) {
-        lines.addLast(line)
-        while (lines.size > 120) lines.removeFirst()
-    }
-
-    @Synchronized
-    fun text(): String = lines.joinToString("\n")
-
-    @Synchronized
-    fun clear() {
-        lines.clear()
-    }
-}
-
 private const val UA =
     "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Mobile Safari/537.36"
 
@@ -65,6 +46,9 @@ private fun buildHttp(jar: CookieJar): OkHttpClient {
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        // redirects are followed by hand so every hop is in the log with its scheme and host
+        .followRedirects(false)
+        .followSslRedirects(false)
         .sslSocketFactory(ctx.socketFactory, tm)
         .hostnameVerifier { _, _ -> true }
         .connectionSpecs(listOf(legacy, ConnectionSpec.CLEARTEXT))
@@ -74,109 +58,187 @@ private fun buildHttp(jar: CookieJar): OkHttpClient {
 /**
  * Talks to a ZTE home gateway (ZXHN H188A family) the way its own web page does.
  *
- * Two firmware families exist on these boxes and they log in differently:
- *  - LUA   : /?_type=loginData&_tag=login_entry  -> {"sess_token":..}, then menuView/menuData tags.
+ * Two firmware families exist on these boxes:
+ *  - LUA   : /?_type=loginData&_tag=login_entry -> {"sess_token":..}, then menuView/menuData tags.
  *  - LEGACY: GET / -> _sessionTOKEN, logintoken_lua.lua salt, then common_page/<tag>.
- * The client tries LUA first and falls back to LEGACY only when the router does not understand
- * the LUA handshake. A rejected password is never retried, so the router's lockout is not tripped.
+ *
+ * The firmware keeps the session on its side and wants it handed back on every call: as the
+ * _sessionTOKEN query parameter, or a header, or a form field, depending on the build. Which one
+ * works is discovered once, per session, and then used for every request. A session that still
+ * dies is re-opened once and the request repeated, so one dropped session is not a dead end.
  */
 class ZteClient(hostIn: String, private val user: String, private val pass: String) {
 
     enum class Mode { LUA, LEGACY }
+    enum class Tok { QUERY, HEADER, BODY, NONE }
 
     var mode: Mode = Mode.LUA
+        private set
+    var tokMode: Tok = Tok.QUERY
+        private set
+
+    /** scheme://host, pinned once and used for every request of the session. */
+    var base: String = ""
         private set
 
     private var host: String = hostIn.trim()
         .removePrefix("http://").removePrefix("https://")
         .trimEnd('/').substringBefore('/')
 
-    private var base = ""
     private var sessionToken = ""
     private var tmpToken = ""
-    private var blockStyle = 0 // 0 unknown, 1 wlan_macfilter, 2 firewall mac filter
+    private var blockStyle = 0
+    private var reauthing = false
+    private var loginCount = 0
 
-    private val jar = object : CookieJar {
-        private val store = LinkedHashMap<String, Cookie>()
-        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            synchronized(store) { for (c in cookies) store[c.name] = c }
-        }
-
-        override fun loadForRequest(url: HttpUrl): List<Cookie> {
-            synchronized(store) { return store.values.toList() }
-        }
-
-        fun clear() {
-            synchronized(store) { store.clear() }
-        }
-    }
-
+    private val jar = LogJar()
     private val http = buildHttp(jar)
 
-    // ---------------------------------------------------------------- plumbing
+    private inner class LogJar : CookieJar {
+        private val store = LinkedHashMap<String, Cookie>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            synchronized(store) {
+                for (c in cookies) {
+                    store[c.name] = c
+                    Diag.add("   cookie: ${c.name}=${clip(c.value, 40)}  (${c.domain}${c.path})")
+                }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> =
+            synchronized(store) { store.values.toList() }
+
+        fun dump(): String = synchronized(store) {
+            if (store.isEmpty()) "مفيش" else store.values.joinToString("; ") { it.name + "=" + clip(it.value, 40) }
+        }
+
+        fun clear() = synchronized(store) { store.clear() }
+    }
+
+    private data class Resp(val code: Int, val body: String, val url: String)
+
+    // ---------------------------------------------------------------- small helpers
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
-    private fun get(path: String, referer: String = "/"): String {
-        val req = Request.Builder()
-            .url(base + path)
-            .header("User-Agent", UA)
-            .header("Referer", base + referer)
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("Accept", "*/*")
-            .get()
-            .build()
-        try {
-            http.newCall(req).execute().use { r ->
-                val body = r.body?.string().orEmpty()
-                Diag.add("GET  $path  -> ${r.code}  ${summarize(body)}")
-                if (!r.isSuccessful) throw RouterError(ErrKind.OTHER, "الراوتر رد بـ ${r.code}")
-                return body
+    private fun clip(s: String, n: Int): String {
+        val one = s.replace("\r", " ").replace("\n", " ⏎ ").replace("\t", " ")
+        return if (one.length <= n) one else one.substring(0, n) + "…(${s.length})"
+    }
+
+    private fun schemeOf(u: String) = u.substringBefore("://", "http")
+
+    private fun hostOf(u: String) = u.substringAfter("://", u).substringBefore('/')
+
+    private fun join(p: String): String =
+        if (p.startsWith("http")) p else base + (if (p.startsWith("/")) p else "/$p")
+
+    private fun token(): String = if (tmpToken.isNotEmpty()) tmpToken else sessionToken
+
+    private fun withTok(url: String, t: Tok): String {
+        if (t != Tok.QUERY) return url
+        val v = token()
+        if (v.isEmpty()) return url
+        if (url.contains("_sessionTOKEN=")) return url
+        return url + (if (url.contains('?')) "&" else "?") + "_sessionTOKEN=" + enc(v)
+    }
+
+    /** The password itself never reaches the log; only enough of the hash to see it was made. */
+    private fun mask(body: String): String =
+        body.replace(Regex("(Password=)([^&]{0,8})[^&]*"), "$1$2…")
+            .replace(Regex("(KeyPassphrase=)[^&]*"), "$1…")
+
+    // ---------------------------------------------------------------- one request
+
+    private fun send(
+        method: String,
+        path: String,
+        body: String? = null,
+        extra: List<Pair<String, String>> = emptyList(),
+        referer: String = "/",
+        t: Tok = tokMode
+    ): Resp {
+        var url = withTok(join(path), t)
+        var verb = method
+        var payload = body
+        var hop = 0
+        while (true) {
+            val b = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("Accept", "*/*")
+                .header("Referer", join(referer))
+                .header("X-Requested-With", "XMLHttpRequest")
+            if (verb != "GET") b.header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            for ((k, v) in extra) b.header(k, v)
+            if (t == Tok.HEADER && token().isNotEmpty()) b.header("_sessionTOKEN", token())
+            b.method(verb, payload?.toRequestBody(FORM))
+
+            Diag.add("→ $verb $url")
+            Diag.add("   scheme=${schemeOf(url)} host=${hostOf(url)} نمط الرمز=$t")
+            if (extra.isNotEmpty()) Diag.add("   headers: " + extra.joinToString(", ") { it.first + "=" + clip(it.second, 24) })
+            Diag.add("   cookies: " + jar.dump())
+            if (payload != null) Diag.add("   body(${payload.length}B): " + mask(payload))
+
+            val started = System.currentTimeMillis()
+            val r = try {
+                http.newCall(b.build()).execute()
+            } catch (e: Exception) {
+                Diag.add("   ✖ فشل الاتصال: ${e.javaClass.simpleName}: ${e.message}")
+                throw RouterError(ErrKind.UNREACHABLE, "الاتصال بالراوتر اتقطع (${e.message ?: e.javaClass.simpleName})", e)
             }
-        } catch (e: RouterError) {
-            throw e
-        } catch (e: Exception) {
-            throw RouterError(ErrKind.UNREACHABLE, "الاتصال بالراوتر اتقطع (${e.message ?: e.javaClass.simpleName})", e)
+            val code = r.code
+            val ct = r.header("Content-Type") ?: ""
+            val loc = r.header("Location")
+            val text = try { r.body?.string().orEmpty() } catch (e: Exception) { "" }
+            r.close()
+
+            Diag.add("← $code (${System.currentTimeMillis() - started} ms) ${text.length}B $ct")
+            if (text.isNotEmpty()) Diag.add("   body: " + clip(text, 700))
+            Diag.add("   cookies now: " + jar.dump())
+
+            Zte.tmpToken(text)?.let { fresh ->
+                if (fresh != tmpToken) {
+                    tmpToken = fresh
+                    Diag.add("   رمز صفحة جديد (${fresh.length} حرف) — هستخدمه في الطلبات الجاية")
+                }
+            }
+
+            if (code in 300..399 && loc != null) {
+                val next = if (loc.startsWith("http")) loc else base + (if (loc.startsWith("/")) loc else "/$loc")
+                Diag.add("   ↪ تحويل $code إلى $next")
+                if (schemeOf(next) != schemeOf(url) || hostOf(next) != hostOf(url)) {
+                    Diag.add("   ⚠ التحويل غيّر البروتوكول/العنوان — بثبّت على ${schemeOf(next)}://${hostOf(next)}")
+                    base = schemeOf(next) + "://" + hostOf(next)
+                }
+                url = withTok(next, t)
+                if (code != 307 && code != 308) {
+                    verb = "GET"
+                    payload = null
+                }
+                if (++hop > 5) throw RouterError(ErrKind.OTHER, "الراوتر بيعمل تحويلات كتير على نفس الصفحة")
+                continue
+            }
+            return Resp(code, text, url)
         }
     }
 
-    private fun postRaw(path: String, body: String, check: Boolean = false, referer: String = "/"): String {
-        val b = Request.Builder()
-            .url(base + path)
-            .header("User-Agent", UA)
-            .header("Referer", base + referer)
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-        if (check) b.header("Check", Zte.sha256(body))
-        val req = b.post(body.toRequestBody(FORM)).build()
-        try {
-            http.newCall(req).execute().use { r ->
-                val resp = r.body?.string().orEmpty()
-                Diag.add("POST $path  -> ${r.code}  ${summarize(resp)}")
-                if (!r.isSuccessful) throw RouterError(ErrKind.OTHER, "الراوتر رد بـ ${r.code} على الحفظ")
-                return resp
-            }
-        } catch (e: RouterError) {
-            throw e
-        } catch (e: Exception) {
-            throw RouterError(ErrKind.UNREACHABLE, "الاتصال بالراوتر اتقطع (${e.message ?: e.javaClass.simpleName})", e)
-        }
+    private fun get(path: String, referer: String = "/", t: Tok = tokMode): String {
+        val r = send("GET", path, null, emptyList(), referer, t)
+        if (r.code !in 200..299) throw RouterError(ErrKind.OTHER, "الراوتر رد بـ ${r.code} على $path")
+        return r.body
+    }
+
+    private fun postRaw(path: String, body: String, check: Boolean = false, referer: String = "/", t: Tok = tokMode): String {
+        val extra = if (check) listOf("Check" to Zte.sha256(body)) else emptyList()
+        val r = send("POST", path, body, extra, referer, t)
+        if (r.code !in 200..299) throw RouterError(ErrKind.OTHER, "الراوتر رد بـ ${r.code} على الحفظ")
+        return r.body
     }
 
     private fun post(path: String, fields: List<Pair<String, String>>, check: Boolean = false): String =
         postRaw(path, fields.joinToString("&") { enc(it.first) + "=" + enc(it.second) }, check)
-
-    private fun summarize(body: String): String = when {
-        body.isEmpty() -> "رد فاضي"
-        Zte.isTimeout(body) -> "الجلسة انتهت"
-        body.contains("sess_token") -> "JSON دخول"
-        body.contains("<IF_ERRORSTR>") -> "XML: " + (Zte.errorOf(body) ?: "تمام")
-        body.contains("<Instance>") -> "XML (${Zte.instances(body).size} عنصر)"
-        body.contains("_sessionTmpToken") -> "صفحة + رمز"
-        else -> "${body.length} حرف"
-    }
-
-    private fun token(): String = if (tmpToken.isNotEmpty()) tmpToken else sessionToken
 
     // ---------------------------------------------------------------- connect
 
@@ -187,8 +249,10 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         for (port in ports) {
             try {
                 Socket().use { it.connect(InetSocketAddress(name, port), 1500) }
+                Diag.add("الراوتر بيرد على المنفذ $port")
                 return true
             } catch (_: Exception) {
+                Diag.add("مفيش رد على المنفذ $port")
             }
         }
         return false
@@ -196,32 +260,46 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
 
     fun connect() {
         Diag.clear()
+        Diag.add("=== محاولة دخول · $host · المستخدم=$user · طول الباسورد=${pass.length} ===")
         if (!reachable()) {
             throw RouterError(ErrKind.UNREACHABLE, "مش لاقي الراوتر على $host. اتأكد إنك متوصل بواي فاي البيت.")
         }
         if (base.isEmpty()) pickScheme()
-        try {
-            loginLua()
-            mode = Mode.LUA
-            return
-        } catch (e: RouterError) {
-            if (e.kind == ErrKind.AUTH) throw e
-            Diag.add("الدخول الحديث مرفوض: ${e.message}")
-        }
-        jar.clear()
-        sessionToken = ""
-        tmpToken = ""
-        try {
-            loginLegacy()
-            mode = Mode.LEGACY
-        } catch (e: RouterError) {
-            if (e.kind == ErrKind.AUTH) throw e
-            throw RouterError(
-                ErrKind.AUTH,
-                "الراوتر رد لكن البرنامج مش عارف يدخل. اتأكد من الباسورد، أو افتح صفحة الراوتر وشوف بنفسك.",
+
+        var last: Throwable? = null
+        for (m in listOf(Mode.LUA, Mode.LEGACY)) {
+            mode = m
+            tokMode = Tok.QUERY
+            jar.clear()
+            sessionToken = ""
+            tmpToken = ""
+            Diag.add("— بجرب عيلة $m على $base")
+            try {
+                if (m == Mode.LUA) loginLua() else loginLegacy()
+            } catch (e: RouterError) {
+                if (e.kind == ErrKind.AUTH) throw e
+                Diag.add("✖ دخول $m ما كملش: ${e.message}")
+                last = e
+                continue
+            }
+            val failed = try {
+                probeRead()
+                null
+            } catch (e: Throwable) {
                 e
-            )
+            }
+            if (failed == null) {
+                Diag.add("✔ الجلسة شغالة: $m · الرمز بينفع بنمط $tokMode · العنوان $base")
+                return
+            }
+            Diag.add("✖ الدخول على $m نجح بس أول قراءة فشلت: ${failed.message}")
+            last = failed
         }
+        throw RouterError(
+            ErrKind.SESSION,
+            "الراوتر قبل الباسورد بس رفض الجلسة بعدها. السجل فيه كل خطوة — ابعتهولي.",
+            last
+        )
     }
 
     private fun pickScheme() {
@@ -231,15 +309,15 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
             try {
                 val req = Request.Builder().url("$candidate/").header("User-Agent", UA).get().build()
                 http.newCall(req).execute().use { r ->
-                    val code = r.code
-                    Diag.add("فحص $candidate -> $code")
-                    if (code in 200..499) {
+                    Diag.add("فحص $candidate -> ${r.code} · تحويل: ${r.header("Location") ?: "مفيش"}")
+                    if (r.code in 200..499) {
                         base = candidate
+                        Diag.add("✔ البروتوكول اللي هستخدمه: $candidate")
                         return
                     }
                 }
             } catch (e: Exception) {
-                Diag.add("فحص $candidate فشل: ${e.message ?: e.javaClass.simpleName}")
+                Diag.add("فحص $candidate فشل: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
         throw RouterError(ErrKind.UNREACHABLE, "الراوتر مش بيرد على $host.")
@@ -247,15 +325,19 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
 
     private fun loginLua() {
         jar.clear()
+        loginCount++
+        Diag.add("— دخول حديث (LUA) محاولة $loginCount")
         val entry = get("/?_type=loginData&_tag=login_entry")
         val sess = Zte.sessToken(entry)
             ?: throw RouterError(ErrKind.UNSUPPORTED, "الراوتر مش بيستخدم صفحة ZTE الحديثة")
+        Diag.add("   sess_token من الراوتر: ${clip(sess, 12)}")
         val lock = Zte.lockingTime(entry)
         if (lock > 0) {
             throw RouterError(ErrKind.AUTH, "الراوتر قافل الدخول $lock ثانية بعد محاولات غلط. استنى وجرّب.")
         }
         val salt = Zte.loginToken(get("/?_type=loginData&_tag=login_token"))
             ?: throw RouterError(ErrKind.UNSUPPORTED, "مفيش رمز دخول في رد الراوتر")
+        Diag.add("   salt الدخول: ${clip(salt, 12)}")
         val hashed = Zte.sha256(pass + salt)
         val resp = post(
             "/?_type=loginData&_tag=login_entry",
@@ -267,11 +349,16 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
             throw RouterError(ErrKind.AUTH, "الراوتر رفض الدخول. اتأكد من الباسورد.")
         }
         Zte.sessToken(resp)?.let { sessionToken = it }
+        Diag.add("   بعد الدخول: طول رمز الجلسة ${sessionToken.length} · refresh=${Zte.needRefresh(resp)}")
         val home = try { get("/") } catch (e: Exception) { "" }
         Zte.tmpToken(home)?.let { tmpToken = it }
+        Diag.add("   رمز الصفحة: " + if (tmpToken.isEmpty()) "مفيش" else "${tmpToken.length} حرف")
     }
 
     private fun loginLegacy() {
+        jar.clear()
+        loginCount++
+        Diag.add("— دخول قديم (LEGACY) محاولة $loginCount")
         val home = get("/")
         val tok = Zte.legacyToken(home)
             ?: throw RouterError(ErrKind.UNSUPPORTED, "مفيش رمز في صفحة الدخول")
@@ -288,28 +375,106 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         }
         Zte.tmpToken(resp)?.let { tmpToken = it }
         sessionToken = tok
+        Diag.add("   بعد الدخول: طول رمز الجلسة ${sessionToken.length} · رمز الصفحة ${tmpToken.length} حرف")
+    }
+
+    // ---------------------------------------------------------------- session
+
+    private fun probeOrder(): List<Tok> = (listOf(tokMode) + Tok.values().toList()).distinct()
+
+    /** Proves the session right after login, and finds which way the router wants the token back. */
+    private fun probeRead() {
+        val tag = "accessdev_ssiddev_lua.lua"
+        val path = if (mode == Mode.LUA) "/?_type=menuData&_tag=$tag" else "/common_page/$tag"
+        for (t in probeOrder()) {
+            val r = try {
+                send("GET", path, null, emptyList(), "/", t)
+            } catch (e: RouterError) {
+                if (e.kind == ErrKind.SESSION) throw e
+                Diag.add("   التحقق بنمط $t ما كملش: ${e.message}")
+                continue
+            }
+            if (!Zte.isLoginPage(r.body)) {
+                if (t != tokMode) {
+                    tokMode = t
+                    Diag.add("✔ الرمز بينفع بنمط $t — هبعت كل الطلبات كده")
+                }
+                return
+            }
+            Diag.add("✖ التحقق بنمط $t رجّع صفحة دخول (${r.body.length} حرف)")
+        }
+        throw RouterError(ErrKind.SESSION, "الراوتر مش قابل الجلسة بأي طريقة إرسال للرمز")
+    }
+
+    private fun <T> session(block: () -> T): T {
+        return try {
+            block()
+        } catch (e: RouterError) {
+            if (e.kind != ErrKind.SESSION || reauthing) throw e
+            reauthing = true
+            try {
+                Diag.add("… الجلسة انتهت. بدخل تاني وأعيد نفس الطلب مرة واحدة.")
+                relogin()
+                block()
+            } finally {
+                reauthing = false
+            }
+        }
+    }
+
+    private fun relogin() {
+        val started = mode
+        jar.clear()
+        sessionToken = ""
+        tmpToken = ""
+        tokMode = Tok.QUERY
+        try {
+            if (started == Mode.LUA) loginLua() else loginLegacy()
+            probeRead()
+            Diag.add("✔ دخلت تاني على $started")
+            return
+        } catch (e: RouterError) {
+            if (e.kind == ErrKind.AUTH) throw e
+            Diag.add("✖ الدخول التاني على $started فشل: ${e.message}")
+        }
+        val other = if (started == Mode.LUA) Mode.LEGACY else Mode.LUA
+        mode = other
+        jar.clear()
+        sessionToken = ""
+        tmpToken = ""
+        if (other == Mode.LUA) loginLua() else loginLegacy()
+        probeRead()
+        Diag.add("✔ دخلت تاني على $other")
     }
 
     // ---------------------------------------------------------------- read/write
 
     private fun openView(view: String) {
-        if (mode == Mode.LUA) {
-            val html = get("/?_type=menuView&_tag=$view&Menu3Location=0")
-            if (Zte.isTimeout(html) && !html.contains("menuView")) {
-                throw RouterError(ErrKind.SESSION, "الجلسة انتهت")
-            }
-            Zte.tmpToken(html)?.let { tmpToken = it }
+        if (mode != Mode.LUA) return
+        val r = send("GET", "/?_type=menuView&_tag=$view&Menu3Location=0", null, emptyList(), "/", tokMode)
+        if (r.code !in 200..299) Diag.add("⚠ menuView $view رد ${r.code}")
+        if (Zte.isLoginPage(r.body) && !r.body.contains("menuView", true)) {
+            throw RouterError(ErrKind.SESSION, "الجلسة انتهت")
         }
     }
 
     private fun readTag(tag: String): String {
         val path = if (mode == Mode.LUA) "/?_type=menuData&_tag=$tag" else "/common_page/$tag"
-        val body = get(path)
-        if (Zte.isTimeout(body)) throw RouterError(ErrKind.SESSION, "الجلسة انتهت")
-        return body
+        for (t in probeOrder()) {
+            val r = send("GET", path, null, emptyList(), "/", t)
+            if (!Zte.isLoginPage(r.body)) {
+                if (t != tokMode) {
+                    tokMode = t
+                    Diag.add("✔ الرمز بينفع بنمط $t")
+                }
+                if (r.code !in 200..299) Diag.add("⚠ $tag رد ${r.code}")
+                return r.body
+            }
+            Diag.add("✖ $tag بنمط $t رجّع صفحة دخول (${r.body.length} حرف)")
+        }
+        throw RouterError(ErrKind.SESSION, "الجلسة انتهت")
     }
 
-    /** Runs a read, but an expired session is a real failure and must reach the caller. */
     private fun tolerant(block: () -> String): String = try {
         block()
     } catch (e: RouterError) {
@@ -339,20 +504,25 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         tolerant { openView(view); "" }
         fields.add("_sessionTOKEN" to token())
         val path = if (mode == Mode.LUA) "/?_type=menuData&_tag=$tag" else "/common_page/$tag"
-        val resp = postRaw(path, fields.joinToString("&") { enc(it.first) + "=" + enc(it.second) }, check = true)
-        if (Zte.isTimeout(resp)) throw RouterError(ErrKind.SESSION, "الجلسة انتهت")
+        val body = fields.joinToString("&") { enc(it.first) + "=" + enc(it.second) }
+        val resp = postRaw(path, body, check = true)
+        if (Zte.isLoginPage(resp)) throw RouterError(ErrKind.SESSION, "الجلسة انتهت")
         val err = Zte.errorOf(resp)
         if (err != null) throw RouterError(ErrKind.REFUSED, "الراوتر رفض التغيير: $err")
     }
 
     // ---------------------------------------------------------------- devices
 
-    fun devices(): List<Zte.Device> {
+    fun devices(): List<Zte.Device> = session {
         val blocked = blockedMacs()
         val out = LinkedHashMap<String, Zte.Device>()
 
         fun take(xml: String, iface: String) {
-            for (row in Zte.instances(xml)) {
+            val rows = Zte.instances(xml)
+            if (rows.isEmpty()) {
+                Diag.add("قايمة $iface فاضية أو مش XML: " + clip(xml, 240))
+            }
+            for (row in rows) {
                 val mac = Zte.normMac(row["MACAddress"] ?: row["MacAddr"] ?: row["MAC"] ?: "")
                 if (mac.isEmpty()) continue
                 val name = (row["HostName"] ?: row["DeviceName"] ?: "").trim()
@@ -368,10 +538,24 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         take(readFirst("localNetStatus", "accessdev_ssiddev_lua.lua"), "واي فاي")
         take(readFirst("localNetStatus", "accessdev_landev_lua.lua", "accessdev_landevs_lua.lua"), "سلك")
 
+        if (out.isEmpty()) {
+            Diag.add("مفيش أجهزة بالأسماء المعروفة — بجرب أسماء تانية لنفس العيلة")
+            val others = listOf(
+                "accessdev_landevs_lua.lua", "accessdev_lua.lua", "lan_dev_lua.lua",
+                "eth_dev_lua.lua", "hosts_lua.lua", "accessdev_list_lua.lua", "wlan_client_lua.lua"
+            )
+            for (tag in others) {
+                val xml = tolerant { readTag(tag) }
+                if (xml.contains("<Instance>")) take(xml, "بديل:$tag")
+                if (out.isNotEmpty()) break
+            }
+        }
+
         for (mac in blocked) {
             if (!out.containsKey(mac)) out[mac] = Zte.Device(mac, "", "", "محظور", false, true)
         }
-        return out.values.sortedWith(
+        Diag.add("الأجهزة: ${out.size} (محظور ${out.values.count { it.blocked }} · متصل ${out.values.count { it.online }})")
+        out.values.sortedWith(
             compareByDescending<Zte.Device> { it.blocked }
                 .thenByDescending { it.online }
                 .thenBy { it.name.lowercase() }
@@ -386,7 +570,7 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         return 1
     }
 
-    fun blockedMacs(): Set<String> {
+    fun blockedMacs(): Set<String> = session {
         if (blockStyle == 0) blockStyle = probeBlockStyle()
         val tag = if (blockStyle == 2) "firewall_macfilter_m.lua" else "wlan_macfilter_lua.lua"
         val view = if (blockStyle == 2) "filterCriteria" else "netFilter"
@@ -396,10 +580,11 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
             val mac = Zte.normMac(row["MACAddress"] ?: row["SrcMacAddr"] ?: "")
             if (mac.isNotEmpty() && mac != "00:00:00:00:00:00") set.add(mac)
         }
-        return set
+        Diag.add("قايمة الحظر: ${set.size} جهاز (ستايل $blockStyle)")
+        set
     }
 
-    fun setBlocked(mac: String, blocked: Boolean, name: String) {
+    fun setBlocked(mac: String, blocked: Boolean, name: String) = session {
         val m = Zte.normMac(mac)
         if (m.isEmpty()) throw RouterError(ErrKind.OTHER, "عنوان MAC غلط")
         if (blockStyle == 0) blockStyle = probeBlockStyle()
@@ -409,10 +594,12 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
             try {
                 if (style == 1) blockWlan(m, blocked, name) else blockFirewall(m, blocked, name)
                 blockStyle = style
-                return
+                Diag.add("الحظر اتنفذ بستايل $style · $m · ${if (blocked) "قفل" else "فتح"}")
+                return@session
             } catch (e: Exception) {
                 last = e
                 Diag.add("الحظر بستايل $style فشل: ${e.message}")
+                if (e is RouterError && e.kind == ErrKind.SESSION) throw e
             }
         }
         throw (last as? RouterError) ?: RouterError(ErrKind.REFUSED, "الراوتر رفض تعديل قائمة الحظر", last)
@@ -445,8 +632,8 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
 
     private fun blockFirewall(mac: String, blocked: Boolean, name: String) {
         val baseXml = readFirst("filterCriteria", "firewall_filterglobal_m.lua")
-        val base = Zte.flat(baseXml)
-        val mode = base["MacFilterTarget"] ?: ""
+        val flat = Zte.flat(baseXml)
+        val mode = flat["MacFilterTarget"] ?: ""
         if (mode.equals("Allow", true)) {
             throw RouterError(
                 ErrKind.REFUSED,
@@ -468,12 +655,12 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
                     )
                 )
             }
-            if (base["MacFilterEnable"] != "1") {
+            if (flat["MacFilterEnable"] != "1") {
                 mutate(
                     "filterCriteria", "firewall_filterglobal_m.lua",
                     mutableListOf(
                         "IF_ACTION" to "Apply",
-                        "OBJ_FWBASE_ID._OBJ_InstID" to (base["_InstID"] ?: "IGD"),
+                        "OBJ_FWBASE_ID._OBJ_InstID" to (flat["_InstID"] ?: "IGD"),
                         "OBJ_FWBASE_ID.MacFilterEnable" to "1",
                         "OBJ_FWBASE_ID.MacFilterTarget" to "Discard"
                     )
@@ -496,8 +683,9 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
 
     // ---------------------------------------------------------------- line / speed
 
-    fun lineStatus(): Zte.Line {
+    fun lineStatus(): Zte.Line = session {
         val dslXml = readFirst("dslStatus", "dsl_interface_status_lua.lua", "dsl_interface_lua.lua")
+        if (!dslXml.contains("<Instance>")) Diag.add("صفحة خط DSL فاضية: " + clip(dslXml, 200))
         val row = Zte.instances(dslXml).firstOrNull() ?: emptyMap()
         val down = row["Downstream_current_rate"]?.toLongOrNull() ?: 0L
         val up = row["Upstream_current_rate"]?.toLongOrNull() ?: 0L
@@ -533,14 +721,16 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
                 c["TotalBytesReceived"]?.toLongOrNull() ?: 0L
             )
         }
-        return Zte.Line(down, up, snr, row["Status"] ?: "", wanConnected, uptime, ssids, false)
+        Diag.add("الخط: نزول $down · طلوع $up · DSL ${row["Status"] ?: "؟"} · نت=${if (wanConnected) "متوصل" else "مش متوصل"}")
+        Zte.Line(down, up, snr, row["Status"] ?: "", wanConnected, uptime, ssids, false)
     }
 
     // ---------------------------------------------------------------- wifi
 
-    fun bands(): List<Zte.Band> {
+    fun bands(): List<Zte.Band> = session {
         val xml = readFirst("wlanBasic", "wlan_wlanbasicadconf_lua.lua")
-        return Zte.instances(xml).mapNotNull { row ->
+        if (!xml.contains("<Instance>")) Diag.add("إعدادات الواي فاي فاضية: " + clip(xml, 240))
+        Zte.instances(xml).mapNotNull { row ->
             val id = row["_InstID"] ?: return@mapNotNull null
             Zte.Band(
                 id = id,
@@ -551,7 +741,7 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         }
     }
 
-    fun setWifi(bandId: String, ssid: String?, newPass: String?, hidden: Boolean?) {
+    fun setWifi(bandId: String, ssid: String?, newPass: String?, hidden: Boolean?) = session {
         if (ssid != null || hidden != null) {
             val rows = Zte.instances(readFirst("wlanBasic", "wlan_wlanbasicadconf_lua.lua"))
             val row = rows.firstOrNull { it["_InstID"] == bandId }
@@ -569,6 +759,7 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
             fields.add("IF_ACTION" to "Apply")
             fields.add("_InstID" to bandId)
             mutate("wlanBasic", "wlan_wlanbasicadconf_lua.lua", fields)
+            Diag.add("اسم الشبكة اتحفظ: ${ssid ?: "(زي ما هو)"} · مخفي=${hidden ?: "زي ما هو"}")
         }
         if (newPass != null) {
             val rows = Zte.instances(readFirst("wlanBasic", "wlan_wlanpsk_lua.lua"))
@@ -583,15 +774,18 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
             fields.add("IF_ACTION" to "Apply")
             fields.add("_InstID" to row["_InstID"]!!)
             mutate("wlanBasic", "wlan_wlanpsk_lua.lua", fields)
+            Diag.add("باسورد الواي فاي اتحفظ (${newPass.length} حرف)")
         }
     }
 
     fun reboot() {
         runCatching {
-            mutate(
-                "rebootAndReset", "devmgr_restartmgr_lua.lua",
-                mutableListOf("IF_ACTION" to "Restart", "Btn_restart" to "")
-            )
+            session {
+                mutate(
+                    "rebootAndReset", "devmgr_restartmgr_lua.lua",
+                    mutableListOf("IF_ACTION" to "Restart", "Btn_restart" to "")
+                )
+            }
         }
     }
 

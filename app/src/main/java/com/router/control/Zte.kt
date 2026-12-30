@@ -83,6 +83,22 @@ object Zte {
         return s.ifBlank { "خطأ $id" }
     }
 
+    /**
+     * A reply that is the router's login page means the session it was given is gone.
+     * menuData answers are XML, so any HTML with a login form there is a kicked-out session.
+     */
+    fun isLoginPage(body: String): Boolean {
+        if (body.isEmpty()) return false
+        if (body.contains("SessionTimeout", true)) return true
+        if (body.contains("ajax_session_timeout", true)) return true
+        if (body.contains("Welcome, Please login in", true)) return true
+        if (body.contains("loginWrapper") && !body.contains("<Instance>")) return true
+        if (body.contains("<Instance>")) return false
+        val lower = body.lowercase()
+        if (lower.contains("<html") && lower.contains("login") && lower.contains("password")) return true
+        return false
+    }
+
     fun isTimeout(body: String): Boolean =
         body.contains("SessionTimeout", true) ||
             body.contains("ajax_session_timeout", true) ||

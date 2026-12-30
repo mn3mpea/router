@@ -13,6 +13,15 @@
     <string name="open_page">صفحة الراوتر كاملة</string>
     <string name="open_page_hint">لو البرنامج مش عارف يتحكم، الصفحة دي بتفتح كل حاجة زي المتصفح.</string>
     <string name="show_log">سجل المحاولات</string>
+    <string name="share_log">شارك السجل</string>
+    <string name="copy_log">انسخ السجل</string>
+    <string name="clear_log">امسح السجل</string>
+    <string name="log_empty">مفيش حاجة في السجل لسه.</string>
+    <string name="log_title">سجل المحاولات</string>
+    <string name="share_via">ابعت السجل</string>
+    <string name="copied">السجل اتنسخ</string>
+    <string name="log_tip">دوس «سجل المحاولات» فوق وابعتهولي.</string>
+    <string name="log_help">كل طلب بيروح للراوتر وكل رد بيرجع بيتسجل هنا. لو أي شاشة طلعت فاضية، ابعت السجل ده.</string>
     <string name="hide_log">اقفل السجل</string>
 
     <string name="devices_title">الأجهزة المتوصلة</string>

@@ -34,6 +34,7 @@ class LoginActivity : AppCompatActivity() {
         window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
         setContentView(R.layout.activity_login)
         prefs = Prefs(this)
+        Diag.init(this)
 
         host = findViewById(R.id.host)
         user = findViewById(R.id.user)
@@ -60,10 +61,16 @@ class LoginActivity : AppCompatActivity() {
                 log.visibility = View.GONE
                 logToggle.text = getString(R.string.show_log)
             } else {
-                log.text = Diag.text().ifBlank { "مفيش حاجة في السجل لسه." }
+                log.text = Diag.text().ifBlank { getString(R.string.log_empty) }
                 log.visibility = View.VISIBLE
                 logToggle.text = getString(R.string.hide_log)
             }
+        }
+        findViewById<TextView>(R.id.shareLog).setOnClickListener { LogShare.share(this) }
+        findViewById<TextView>(R.id.copyLog).setOnClickListener { LogShare.copy(this) }
+        findViewById<TextView>(R.id.clearLog).setOnClickListener {
+            Diag.clear()
+            log.text = getString(R.string.log_empty)
         }
 
         if (!Net.onWifi(this)) {
@@ -118,7 +125,7 @@ class LoginActivity : AppCompatActivity() {
             else -> e.message ?: e.javaClass.simpleName
         }
         show(msg)
-        log.text = Diag.text()
+        log.text = Diag.text().ifBlank { getString(R.string.log_empty) }
         log.visibility = View.VISIBLE
         logToggle.text = getString(R.string.hide_log)
     }
