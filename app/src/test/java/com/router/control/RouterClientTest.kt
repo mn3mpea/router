@@ -21,8 +21,8 @@ class RouterClientTest {
     private lateinit var server: ServerSocket
     private var port = 0
     private val posts: MutableList<Pair<String, String>> = Collections.synchronizedList(ArrayList())
-    private var loginPosts = 0
-    private var expireSession = false
+    @Volatile private var loginPosts = 0
+    @Volatile private var expireSession = false
 
     private val devicesXml = """
         <ajax_response_xml_root><OBJ_ACCESSDEV_ID>
@@ -101,6 +101,9 @@ class RouterClientTest {
 
     @After
     fun tearDown() {
+        println("---- DIAG ----")
+        println(Diag.text())
+        println("---- END ----")
         runCatching { server.close() }
     }
 
