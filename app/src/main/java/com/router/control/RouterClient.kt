@@ -308,16 +308,26 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         return body
     }
 
+    /** Runs a read, but an expired session is a real failure and must reach the caller. */
+    private fun tolerant(block: () -> String): String = try {
+        block()
+    } catch (e: RouterError) {
+        if (e.kind == ErrKind.SESSION) throw e
+        ""
+    } catch (e: Exception) {
+        ""
+    }
+
     private fun readFirst(view: String, vararg tags: String): String {
-        runCatching { openView(view) }
+        tolerant { openView(view); "" }
         for (t in tags) {
-            val body = runCatching { readTag(t) }.getOrDefault("")
+            val body = tolerant { readTag(t) }
             if (body.contains("<Instance>")) return body
         }
         if (mode == Mode.LEGACY) {
-            runCatching { get("getpage.lua?pid=1002&nextpage=$view.lp") }
+            tolerant { get("getpage.lua?pid=1002&nextpage=$view.lp") }
             for (t in tags) {
-                val body = runCatching { readTag(t) }.getOrDefault("")
+                val body = tolerant { readTag(t) }
                 if (body.contains("<Instance>")) return body
             }
         }
@@ -325,7 +335,7 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
     }
 
     private fun mutate(view: String, tag: String, fields: MutableList<Pair<String, String>>) {
-        runCatching { openView(view) }
+        tolerant { openView(view); "" }
         fields.add("_sessionTOKEN" to token())
         val path = if (mode == Mode.LUA) "/?_type=menuData&_tag=$tag" else "/common_page/$tag"
         val resp = postRaw(path, fields.joinToString("&") { enc(it.first) + "=" + enc(it.second) }, check = true)
@@ -368,9 +378,9 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
     }
 
     private fun probeBlockStyle(): Int {
-        val wlan = runCatching { readFirst("netFilter", "wlan_macfilter_lua.lua") }.getOrDefault("")
+        val wlan = tolerant { readFirst("netFilter", "wlan_macfilter_lua.lua") }
         if (wlan.contains("MACAddress") || wlan.contains("SrcMacAddr")) return 1
-        val fw = runCatching { readFirst("filterCriteria", "firewall_macfilter_m.lua") }.getOrDefault("")
+        val fw = tolerant { readFirst("filterCriteria", "firewall_macfilter_m.lua") }
         if (fw.contains("MACAddress") || fw.contains("SrcMacAddr")) return 2
         return 1
     }
@@ -379,7 +389,7 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
         if (blockStyle == 0) blockStyle = probeBlockStyle()
         val tag = if (blockStyle == 2) "firewall_macfilter_m.lua" else "wlan_macfilter_lua.lua"
         val view = if (blockStyle == 2) "filterCriteria" else "netFilter"
-        val xml = runCatching { readFirst(view, tag) }.getOrDefault("")
+        val xml = tolerant { readFirst(view, tag) }
         val set = LinkedHashSet<String>()
         for (row in Zte.instances(xml)) {
             val mac = Zte.normMac(row["MACAddress"] ?: row["SrcMacAddr"] ?: "")

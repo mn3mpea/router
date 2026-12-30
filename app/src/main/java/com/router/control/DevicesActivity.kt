@@ -84,10 +84,13 @@ class DevicesActivity : AppCompatActivity() {
             ui.post {
                 progress.visibility = View.GONE
                 line = l
-                if (err != null) {
+                val problem = err
+                if (problem != null) {
                     banner.visibility = View.VISIBLE
-                    banner.text = describe(err)
-                    if (err is RouterError && err.kind == ErrKind.SESSION) backToLogin(err.message ?: "")
+                    banner.text = describe(problem)
+                    if (problem is RouterError && problem.kind == ErrKind.SESSION) {
+                        backToLogin(problem.message ?: "")
+                    }
                 } else {
                     banner.visibility = View.GONE
                     adapter.set(devs)
