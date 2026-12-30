@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">الراوتر</string>
+
+    <string name="login_title">ادخل على الراوتر</string>
+    <string name="login_sub">البرنامج بيوصل لصفحة الراوتر على شبكة البيت ويسحب منها الأجهزة المتوصلة.</string>
+    <string name="host_label">عنوان الراوتر</string>
+    <string name="user_label">اسم المستخدم</string>
+    <string name="pass_label">باسورد الراوتر</string>
+    <string name="pass_hint">مكتوب على اللزقة تحت الراوتر</string>
+    <string name="remember">احفظ البيانات على الجهاز</string>
+    <string name="connect">دخول</string>
+    <string name="open_page">صفحة الراوتر كاملة</string>
+    <string name="open_page_hint">لو البرنامج مش عارف يتحكم، الصفحة دي بتفتح كل حاجة زي المتصفح.</string>
+    <string name="show_log">سجل المحاولات</string>
+    <string name="hide_log">اقفل السجل</string>
+
+    <string name="devices_title">الأجهزة المتوصلة</string>
+    <string name="refresh">تحديث</string>
+    <string name="wifi">الواي فاي</string>
+    <string name="logout">خروج</string>
+    <string name="not_home_wifi">انت مش متوصل بواي فاي البيت، أو الراوتر مش بيرد. التحكم كله بيشتغل من جوّه شبكة البيت بس.</string>
+    <string name="no_devices">مفيش أجهزة ظاهرة.</string>
+    <string name="block">قطع النت</string>
+    <string name="unblock">رجّع النت</string>
+    <string name="blocked_chip">محظور</string>
+    <string name="online_chip">متصل</string>
+    <string name="offline_chip">مش متصل</string>
+    <string name="confirm_block">تقفل النت عن الجهاز ده؟</string>
+    <string name="confirm_block_msg">الجهاز هيفضل موصول بالواي فاي بس مش هيعرف يفتح أي حاجة على النت.</string>
+    <string name="yes">أيوه</string>
+    <string name="no">لأ</string>
+    <string name="rename">تسمية الجهاز</string>
+    <string name="rename_msg">اسم يفضل على الجهاز ده في البرنامج.</string>
+    <string name="save">حفظ</string>
+    <string name="cancel">إلغاء</string>
+
+    <string name="wifi_title">الواي فاي</string>
+    <string name="ssid_label">اسم الشبكة</string>
+    <string name="wifi_pass_label">باسورد الواي فاي</string>
+    <string name="hidden_label">إخفاء اسم الشبكة</string>
+    <string name="wifi_warn">لو غيّرت الاسم أو الباسورد، كل الأجهزة المتوصلة هتفصل وهتحتاج تدخل بالبيانات الجديدة.</string>
+    <string name="wifi_saved">اتحفظ. لو الأجهزة فصلت، وصّلها بالبيانات الجديدة.</string>
+    <string name="keep_pass">سيبها فاضية لو مش عايز تغيّر الباسورد</string>
+
+    <string name="web_title">صفحة الراوتر</string>
+
+    <string name="err_unreachable">مش قادر أوصل للراوتر. اتأكد إنك على واي فاي البيت.</string>
+    <string name="err_auth">اسم المستخدم أو الباسورد غلط.</string>
+    <string name="err_session">الجلسة انتهت. جرّب تدخل تاني.</string>
+    <string name="err_busy">في جلسة مفتوحة على صفحة الراوتر من متصفح تاني. اقفلها وجرّب.</string>
+</resources>
