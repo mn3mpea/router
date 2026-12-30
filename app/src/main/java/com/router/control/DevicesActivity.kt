@@ -94,7 +94,12 @@ class DevicesActivity : AppCompatActivity() {
                 } else {
                     banner.visibility = View.GONE
                     adapter.set(devs)
-                    empty.visibility = if (devs.isEmpty()) View.VISIBLE else View.GONE
+                    if (devs.isEmpty()) {
+                        empty.visibility = View.VISIBLE
+                        empty.text = "الراوتر رد على البرنامج، بس رجّع قايمة أجهزة فاضية. غالباً نسخة الراوتر دي بتسمّي صفحة الأجهزة باسم تاني. افتح صفحة الراوتر وشوف الأجهزة بنفسك."
+                    } else {
+                        empty.visibility = View.GONE
+                    }
                     if (!Net.onWifi(this)) {
                         banner.visibility = View.VISIBLE
                         banner.text = getString(R.string.not_home_wifi)
