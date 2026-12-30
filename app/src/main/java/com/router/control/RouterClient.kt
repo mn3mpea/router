@@ -225,7 +225,8 @@ class ZteClient(hostIn: String, private val user: String, private val pass: Stri
     }
 
     private fun pickScheme() {
-        for (scheme in listOf("https", "http")) {
+        val order = if (host.substringAfter(':', "").toIntOrNull() != null) listOf("http", "https") else listOf("https", "http")
+        for (scheme in order) {
             val candidate = "$scheme://$host"
             try {
                 val req = Request.Builder().url("$candidate/").header("User-Agent", UA).get().build()

@@ -1,13 +1,15 @@
 package com.router.control
 
-import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import java.net.InetSocketAddress
+import java.io.BufferedInputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.Collections
 
 /**
@@ -16,7 +18,7 @@ import java.util.Collections
  */
 class RouterClientTest {
 
-    private lateinit var server: HttpServer
+    private lateinit var server: ServerSocket
     private var port = 0
     private val posts: MutableList<Pair<String, String>> = Collections.synchronizedList(ArrayList())
     private var loginPosts = 0
@@ -81,55 +83,106 @@ class RouterClientTest {
 
     @Before
     fun setUp() {
-        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/") { ex -> handle(ex) }
-        server.start()
-        port = server.address.port
+        server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        port = server.localPort
+        val t = Thread {
+            while (!server.isClosed) {
+                val socket = try {
+                    server.accept()
+                } catch (e: Exception) {
+                    return@Thread
+                }
+                Thread { serve(socket) }.apply { isDaemon = true }.start()
+            }
+        }
+        t.isDaemon = true
+        t.start()
     }
 
     @After
     fun tearDown() {
-        server.stop(0)
+        runCatching { server.close() }
     }
 
-    private fun reply(ex: HttpExchange, code: Int, body: String) {
-        val bytes = body.toByteArray()
-        ex.responseHeaders.add("Content-Type", "text/xml; charset=utf-8")
-        ex.sendResponseHeaders(code, bytes.size.toLong())
-        ex.responseBody.use { it.write(bytes) }
+    private fun readLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val c = input.read()
+            if (c == -1) return if (sb.isEmpty()) null else sb.toString()
+            if (c == '\n'.code) return sb.toString().trimEnd('\r')
+            sb.append(c.toChar())
+        }
     }
 
-    private fun handle(ex: HttpExchange) {
-        val query = ex.requestURI.rawQuery ?: ""
-        val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+    private fun serve(socket: Socket) {
+        try {
+            socket.use {
+                val input = BufferedInputStream(socket.getInputStream())
+                val requestLine = readLine(input) ?: return
+                var length = 0
+                while (true) {
+                    val header = readLine(input) ?: break
+                    if (header.isEmpty()) break
+                    if (header.lowercase().startsWith("content-length:")) {
+                        length = header.substringAfter(":").trim().toIntOrNull() ?: 0
+                    }
+                }
+                val buffer = ByteArray(length)
+                var read = 0
+                while (read < length) {
+                    val n = input.read(buffer, read, length - read)
+                    if (n < 0) break
+                    read += n
+                }
+                val body = String(buffer, 0, read)
+                val parts = requestLine.split(" ")
+                val method = parts[0]
+                val target = parts[1]
+                val query = target.substringAfter("?", "")
+                val answer = route(method, query, body)
+                val bytes = answer.toByteArray()
+                val out = socket.getOutputStream()
+                out.write(
+                    ("HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\n" +
+                        "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                )
+                out.write(bytes)
+                out.flush()
+            }
+        } catch (e: Exception) {
+            // a TLS handshake attempt lands here; the client falls back to http on its own
+        }
+    }
+
+    private fun route(method: String, query: String, body: String): String {
         val viewHtml = "<html><script>var _sessionTmpToken = \"\\x74\\x6f\\x6b\\x65\\x6e\\x31\";</script></html>"
 
-        when {
-            query.contains("_tag=login_entry") && ex.requestMethod == "GET" ->
-                reply(ex, 200, "{\"sess_token\":\"sess1\",\"lockingTime\":\"0\"}")
+        return when {
+            query.contains("_tag=login_entry") && method == "GET" ->
+                "{\"sess_token\":\"sess1\",\"lockingTime\":\"0\"}"
 
             query.contains("_tag=login_token") ->
-                reply(ex, 200, "<ajax_response_xml_root>999</ajax_response_xml_root>")
+                "<ajax_response_xml_root>999</ajax_response_xml_root>"
 
-            query.contains("_tag=login_entry") && ex.requestMethod == "POST" -> {
+            query.contains("_tag=login_entry") && method == "POST" -> {
                 loginPosts++
                 posts.add("login" to body)
                 val expected = Zte.sha256("secret" + "999")
                 if (body.contains("Password=$expected")) {
-                    reply(ex, 200, "{\"login_need_refresh\":true,\"sess_token\":\"sess2\"}")
+                    "{\"login_need_refresh\":true,\"sess_token\":\"sess2\"}"
                 } else {
-                    reply(ex, 200, "{\"loginErrMsg\":\"bad password\",\"login_need_refresh\":false}")
+                    "{\"loginErrMsg\":\"bad password\",\"login_need_refresh\":false}"
                 }
             }
 
-            query.contains("_type=menuView") -> reply(ex, 200, viewHtml)
+            query.contains("_type=menuView") -> viewHtml
 
-            query.contains("_tag=menuData") && ex.requestMethod == "GET" -> {
+            query.contains("_tag=menuData") && method == "GET" -> {
                 if (expireSession) {
-                    reply(ex, 200, "<html>SessionTimeout</html>")
+                    "<html>SessionTimeout</html>"
                 } else {
                     val tag = query.substringAfter("_tag=")
-                    val xml = when {
+                    when {
                         tag.startsWith("accessdev_ssiddev_lua.lua") -> devicesXml
                         tag.startsWith("accessdev_landev") -> "<ajax_response_xml_root></ajax_response_xml_root>"
                         tag.startsWith("wlan_macfilter_lua.lua") -> macFilterXml
@@ -139,16 +192,15 @@ class RouterClientTest {
                         tag.startsWith("wlan_wlanpsk_lua.lua") -> wlanPskXml
                         else -> "<ajax_response_xml_root></ajax_response_xml_root>"
                     }
-                    reply(ex, 200, xml)
                 }
             }
 
-            query.contains("_tag=menuData") && ex.requestMethod == "POST" -> {
+            query.contains("_tag=menuData") && method == "POST" -> {
                 posts.add(query.substringAfter("_tag=") to body)
-                reply(ex, 200, "<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>")
+                "<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>"
             }
 
-            else -> reply(ex, 200, "<html>ok</html>")
+            else -> "<html>ok</html>"
         }
     }
 
