@@ -138,10 +138,11 @@ class RouterClientTest {
                     read += n
                 }
                 val body = String(buffer, 0, read)
-                val parts = requestLine.split(" ")
-                val method = parts[0]
-                val target = parts[1]
+                val parts = requestLine.trim().split(Regex("\\s+"))
+                val method = parts.getOrElse(0) { "" }.uppercase()
+                val target = parts.getOrElse(1) { "" }
                 val query = target.substringAfter("?", "")
+                println("REQ line=[$requestLine] method=[$method] target=[$target]")
                 val answer = route(method, query, body)
                 val bytes = answer.toByteArray()
                 val out = socket.getOutputStream()
