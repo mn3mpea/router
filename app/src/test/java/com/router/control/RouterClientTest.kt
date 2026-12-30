@@ -142,7 +142,6 @@ class RouterClientTest {
                 val method = parts.getOrElse(0) { "" }.uppercase()
                 val target = parts.getOrElse(1) { "" }
                 val query = target.substringAfter("?", "")
-                println("REQ line=[$requestLine] method=[$method] target=[$target]")
                 val answer = route(method, query, body)
                 val bytes = answer.toByteArray()
                 val out = socket.getOutputStream()
@@ -181,7 +180,7 @@ class RouterClientTest {
 
             query.contains("_type=menuView") -> viewHtml
 
-            query.contains("_tag=menuData") && method == "GET" -> {
+            query.contains("_type=menuData") && method == "GET" -> {
                 if (expireSession) {
                     "<html>SessionTimeout</html>"
                 } else {
@@ -199,7 +198,7 @@ class RouterClientTest {
                 }
             }
 
-            query.contains("_tag=menuData") && method == "POST" -> {
+            query.contains("_type=menuData") && method == "POST" -> {
                 posts.add(query.substringAfter("_tag=") to body)
                 "<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>"
             }
